@@ -1,0 +1,35 @@
+# compose.yml
+services:
+  docker-logs-to-max:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+    image: docker-logs-to-max:${VERSION:-dev}
+    restart: unless-stopped
+    environment:
+      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN}
+      MAX_DEBUG_CHAT_ID: ${MAX_DEBUG_CHAT_ID}
+      MAX_ALERT_CHAT_ID: ${MAX_ALERT_CHAT_ID}
+      LOG_BATCH_SECONDS: 60
+      CONTEXT_BEFORE_LINES: 10
+      INCIDENT_DELAY_SECONDS: 1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+  example:
+    image: alpine:3.24
+    depends_on: [docker-logs-to-max]
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        sleep 3
+        echo '[INFO] Example worker started'
+        echo '[WARN] Request is taking longer than expected' >&2
+        sleep 3
+        echo '[INFO] Retrying request'
+        echo '[ERROR] Example request failed' >&2
+        echo '[ALERT] Example request needs attention'
+        echo '[SUCCESS] Example worker recovered'
+        sleep 5
