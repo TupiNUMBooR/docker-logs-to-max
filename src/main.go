@@ -77,7 +77,7 @@ func env(name, fallback string) string {
 }
 
 func logLine(component, message string) string {
-	return fmt.Sprintf("[%s] [%s] %s", time.Now().UTC().Format(time.RFC3339), component, message)
+	return fmt.Sprintf("[%s] [%s] %s", time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), component, message)
 }
 
 func logf(format string, args ...any) {
@@ -113,7 +113,7 @@ func run(ctx context.Context, c config) error {
 	workers.Go(func() { q.send(workerCtx, "debug", c.debugChat, c.retry, post) })
 	workers.Go(func() { q.send(workerCtx, "error", c.alertChat, c.retry, post) })
 	workers.Go(func() { q.send(workerCtx, "alert", c.alertChat, c.retry, post) })
-	lifecycle(workerCtx, post, c.alertChat, "🟢 START", "Started VERSION="+c.version)
+	lifecycle(workerCtx, post, c.alertChat, "🟢 START", fmt.Sprintf("Starting docker-logs-to-max (version=%s)", c.version))
 
 	records := make(chan record)
 	watchCtx, stopWatch := context.WithCancel(ctx)
@@ -122,13 +122,13 @@ func run(ctx context.Context, c config) error {
 	aggregator := collector{config: c, queue: q, work: work, self: docker.self}
 	err = aggregator.run(ctx, records)
 	if ctx.Err() != nil {
-		lifecycle(workerCtx, post, c.alertChat, "🛑 STOP", "Stopped VERSION="+c.version)
+		lifecycle(workerCtx, post, c.alertChat, "🛑 STOP", fmt.Sprintf("Shutting down docker-logs-to-max (version=%s)", c.version))
 	}
 	return err
 }
 
 func lifecycle(ctx context.Context, post sender, chat, header, message string) {
-	line := logLine("entrypoint.sh", message)
+	line := logLine("INFO", message)
 	fmt.Fprintln(os.Stderr, line)
 	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
