@@ -11,9 +11,9 @@ services:
       MAX_BOT_TOKEN: ${MAX_BOT_TOKEN}
       MAX_DEBUG_CHAT_ID: ${MAX_DEBUG_CHAT_ID}
       MAX_ALERT_CHAT_ID: ${MAX_ALERT_CHAT_ID}
-      LOG_BATCH_SECONDS: 60
+      LOG_BATCH_SECONDS: 300
       CONTEXT_BEFORE_LINES: 10
-      INCIDENT_DELAY_SECONDS: 1
+      INCIDENT_DELAY_SECONDS: 2
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 

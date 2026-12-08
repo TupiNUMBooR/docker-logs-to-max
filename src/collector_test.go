@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -26,17 +27,20 @@ func testQueue(t *testing.T, limit int) *queue {
 func queued(t *testing.T, q *queue, name string) []string {
 	t.Helper()
 	dir := filepath.Join(q.dir, name)
-	files, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var bodies []string
-	for _, file := range files {
-		data, err := os.ReadFile(filepath.Join(dir, file.Name()))
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(path)
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
 		bodies = append(bodies, string(data))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 	return bodies
 }
@@ -62,10 +66,10 @@ func TestCollector(t *testing.T) {
 	if err := c.flushDue(now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := queued(t, q, "error"), []string{"🚨 ERROR\n[worker] first\n[worker] second\n[worker] [WARN] slow\n[another] [ERROR] failed\n[worker] after"}; !reflect.DeepEqual(got, want) {
+	if got, want := queued(t, q, "error"), []string{"🚨 ERROR\n[worker] first\n[worker] second\n[worker] [WARN] slow\n[another] [ERROR] failed\n[worker] [ALERT] now\n[worker] [SUCCESS] done\n[worker] after"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("error queue = %q, want %q", got, want)
 	}
-	if got, want := queued(t, q, "alert"), []string{"🔔 ALERT\n[worker] [ALERT] now", "✅ SUCCESS\n[worker] [SUCCESS] done"}; !reflect.DeepEqual(got, want) {
+	if got, want := queued(t, q, "alert"), []string{"🔔 ALERT\n[worker] [ALERT] now"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("alert queue = %q, want %q", got, want)
 	}
 	if got := queued(t, q, "debug"); len(got) != 0 {
@@ -73,6 +77,9 @@ func TestCollector(t *testing.T) {
 	}
 	if err := c.flushDue(now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
+	}
+	if got, want := queued(t, q, "alert"), []string{"🔔 ALERT\n[worker] [ALERT] now", "✅ SUCCESS\n[worker] [SUCCESS] done"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("alert queue = %q, want %q", got, want)
 	}
 	if got := queued(t, q, "debug"); len(got) != 1 || !strings.Contains(got[0], "[collector] [ERROR] self error") || !strings.Contains(got[0], "[worker] [ALERT] now") {
 		t.Fatalf("debug queue = %q", got)
@@ -96,6 +103,84 @@ func TestLongEscapedMessage(t *testing.T) {
 	}
 }
 
+func TestCollectorWindowsAndShutdown(t *testing.T) {
+	q := testQueue(t, 3500)
+	c := collector{config: config{beforeLines: 2, batch: 5 * time.Minute, incident: 2 * time.Second}, queue: q, work: t.TempDir()}
+	start := time.Now()
+	handle := func(after time.Duration, line string) {
+		t.Helper()
+		if err := c.handle(record{"other", "worker", line}, start.Add(after)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flush := func(after time.Duration) {
+		t.Helper()
+		if err := c.flushDue(start.Add(after)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	handle(0, "before")
+	handle(0, "[ERROR] first")
+	handle(0, "[ALERT] first")
+	flush(2 * time.Second)
+	handle(10*time.Second, "[ERROR] second")
+	handle(15*time.Second, "[ALERT] second")
+	handle(20*time.Second, "[ALERT] third")
+	handle(30*time.Second, "more context")
+	flush(time.Minute - time.Millisecond)
+	if got := queued(t, q, "error"); len(got) != 1 {
+		t.Fatalf("errors before deadline: %q", got)
+	}
+	if got := queued(t, q, "alert"); len(got) != 1 {
+		t.Fatalf("alerts before deadline: %q", got)
+	}
+	flush(time.Minute)
+	if got := queued(t, q, "alert"); len(got) != 2 || !strings.Contains(got[1], "[ALERT] second\n\n🔔 ALERT\n[worker] [ALERT] third") {
+		t.Fatalf("accumulated alerts: %q", got)
+	}
+	flush(62 * time.Second)
+	if got := queued(t, q, "error"); len(got) != 2 || !strings.Contains(got[1], "[ERROR] second") || !strings.Contains(got[1], "more context") {
+		t.Fatalf("accumulated errors: %q", got)
+	}
+	handle(63*time.Second, "[ERROR] at shutdown")
+	handle(64*time.Second, "[ALERT] at shutdown")
+	if len(queued(t, q, "debug")) != 0 {
+		t.Fatal("debug logs flushed before five minutes")
+	}
+	if err := c.flushAll(); err != nil {
+		t.Fatal(err)
+	}
+	for channel, count := range map[string]int{"alert": 3, "error": 3, "debug": 1} {
+		if got := queued(t, q, channel); len(got) != count || !strings.Contains(got[count-1], "at shutdown") {
+			t.Fatalf("shutdown %s: %q", channel, got)
+		}
+	}
+}
+
+func TestShutdownDrainsOnceAndRespectsChatRateLimit(t *testing.T) {
+	q := testQueue(t, 3500)
+	for _, channel := range []string{"debug", "error", "alert"} {
+		if err := q.add(channel, channel); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	s := chatSender{queue: q, channels: []string{"alert", "error", "debug"}, post: func(_ context.Context, _, body string) error {
+		got = append(got, body)
+		if body == "alert" {
+			return errors.New("temporary failure")
+		}
+		if body == "error" {
+			return &maxRateLimit{delay: time.Minute}
+		}
+		return nil
+	}}
+	s.drain(context.Background())
+	if want := []string{"alert", "error"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("shutdown attempts = %q, want %q", got, want)
+	}
+}
+
 func TestQueueRetriesFirstFileAndKeepsOrder(t *testing.T) {
 	q := testQueue(t, 3500)
 	for _, body := range []string{"first", "second"} {
@@ -109,7 +194,7 @@ func TestQueueRetriesFirstFileAndKeepsOrder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	var got []string
-	q.send(ctx, "alert", "42", time.Millisecond, func(_ context.Context, chat, body string) error {
+	post := func(_ context.Context, chat, body string) error {
 		got = append(got, chat+": "+body)
 		switch len(got) {
 		case 1:
@@ -118,11 +203,59 @@ func TestQueueRetriesFirstFileAndKeepsOrder(t *testing.T) {
 			cancel()
 		}
 		return nil
-	})
+	}
+	s := chatSender{queue: q, chat: "42", channels: []string{"alert"}, post: post, retry: time.Millisecond, lastBatch: make(map[string]sentBatch)}
+	s.sendNext(ctx, time.Now())
+	s.sendNext(ctx, s.backoff)
+	s.sendNext(ctx, s.lastBatch["alert"].next.Add(-time.Millisecond))
+	s.sendNext(ctx, s.lastBatch["alert"].next)
 	if want := []string{"42: first", "42: first", "42: second"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("attempts = %q, want %q", got, want)
 	}
 	if got := queued(t, q, "alert"); !reflect.DeepEqual(got, []string{"hidden"}) {
 		t.Fatalf("remaining files = %q", got)
+	}
+}
+
+func TestChatSenderPacesChunksAndShares429AcrossChannels(t *testing.T) {
+	q := testQueue(t, 100)
+	if err := q.add("alert", strings.Repeat("a", 100)); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.add("error", "error"); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	s := chatSender{
+		queue: q, channels: []string{"alert", "error"}, spacing: time.Second,
+		retry: 30 * time.Second, lastBatch: make(map[string]sentBatch),
+		post: func(_ context.Context, _, body string) error {
+			got = append(got, body)
+			if len(got) == 1 {
+				return &maxRateLimit{delay: 2 * time.Minute}
+			}
+			return nil
+		},
+	}
+	ctx := context.Background()
+	s.sendNext(ctx, time.Now())
+	s.sendNext(ctx, s.limited.Add(-time.Millisecond))
+	if len(got) != 1 {
+		t.Fatalf("attempts during cooldown: %q", got)
+	}
+	// Expire the cooldown while keeping request start times on the real clock.
+	s.limited = s.next
+	s.sendNext(ctx, s.limited)
+	s.sendNext(ctx, s.next.Add(-time.Millisecond))
+	if len(got) != 2 {
+		t.Fatalf("attempts before the next one-second slot: %q", got)
+	}
+	s.sendNext(ctx, s.next)
+	if len(got) != 3 || len(got[1]) != 89 || len(got[2]) != 11 {
+		t.Fatalf("first batch attempts: %q", got)
+	}
+	s.sendNext(ctx, s.next)
+	if len(got) != 4 || got[3] != "error" {
+		t.Fatalf("attempts = %q", got)
 	}
 }

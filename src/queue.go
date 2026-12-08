@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,66 +19,219 @@ type queue struct {
 }
 
 func (q *queue) add(channel, body string) error {
+	return q.addReader(channel, strings.NewReader(body))
+}
+
+func (q *queue) addReader(channel string, body io.Reader) error {
 	dir := filepath.Join(q.dir, channel)
-	for _, part := range splitEscaped(body, q.maxChars-11) {
-		q.seq++
-		name := fmt.Sprintf("%020d-%06d-%06d.txt", time.Now().Unix(), os.Getpid(), q.seq)
-		if err := publish(dir, name, part); err != nil {
+	staging, err := os.MkdirTemp(dir, ".batch.")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+	r := bufio.NewReader(body)
+	var part strings.Builder
+	size, index := 0, 0
+	save := func() error {
+		name := filepath.Join(staging, fmt.Sprintf("%09d.txt", index))
+		if err := os.WriteFile(name, []byte(part.String()), 0600); err != nil {
+			return err
+		}
+		part.Reset()
+		size = 0
+		index++
+		return nil
+	}
+	for {
+		char, _, err := r.ReadRune()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		width := escapedWidth(char)
+		if size+width > q.maxChars-11 {
+			if err := save(); err != nil {
+				return err
+			}
+		}
+		part.WriteRune(char)
+		size += width
+	}
+	if part.Len() > 0 {
+		if err := save(); err != nil {
 			return err
 		}
 	}
-	return nil
+	if index == 0 {
+		return nil
+	}
+	q.seq++
+	return os.Rename(staging, filepath.Join(dir, fmt.Sprintf("%020d", q.seq)))
 }
 
-func publish(dir, name, body string) error {
-	f, err := os.CreateTemp(dir, ".message.")
-	if err != nil {
-		return err
+func escapedWidth(char rune) int {
+	switch char {
+	case '&':
+		return 5
+	case '<', '>':
+		return 4
+	default:
+		return 1
 	}
-	defer os.Remove(f.Name())
-	_, err = f.WriteString(body)
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(f.Name(), filepath.Join(dir, name))
 }
 
-func (q *queue) send(ctx context.Context, channel, chat string, retry time.Duration, post sender) {
+func (q *queue) pending(channel string, firstOnly bool) []string {
 	dir := filepath.Join(q.dir, channel)
-	for ctx.Err() == nil {
-		entries, err := os.ReadDir(dir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		logf("Cannot read %s queue: %v", channel, err)
+		return nil
+	}
+	var paths []string
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		batch := filepath.Join(dir, entry.Name())
+		parts, err := os.ReadDir(batch)
 		if err != nil {
-			logf("Cannot read %s queue: %v", channel, err)
+			logf("Cannot read %s batch: %v", channel, err)
+			continue
 		}
-		sent := false
-		for _, entry := range entries {
-			if !entry.Type().IsRegular() || strings.HasPrefix(entry.Name(), ".") || !strings.HasSuffix(entry.Name(), ".txt") {
-				continue
-			}
-			path := filepath.Join(dir, entry.Name())
-			body, err := os.ReadFile(path)
-			if err == nil {
-				err = post(ctx, chat, string(body))
-			}
-			if err == nil {
-				if err = os.Remove(path); err == nil {
-					sent = true
-				} else {
-					logf("Cannot remove sent message from %s: %v", channel, err)
+		if len(parts) == 0 {
+			_ = os.Remove(batch)
+		}
+		for _, part := range parts {
+			if part.Type().IsRegular() && strings.HasSuffix(part.Name(), ".txt") {
+				paths = append(paths, filepath.Join(batch, part.Name()))
+				if firstOnly {
+					return paths
 				}
-			} else if ctx.Err() == nil {
-				logf("Send to %s failed; retrying", channel)
 			}
-			break
-		}
-		if !sent {
-			wait(ctx, retry)
 		}
 	}
+	return paths
+}
+
+type sentBatch struct {
+	id   string
+	next time.Time
+}
+
+type chatSender struct {
+	queue     *queue
+	chat      string
+	channels  []string
+	post      sender
+	retry     time.Duration
+	spacing   time.Duration
+	next      time.Time
+	limited   time.Time
+	backoff   time.Time
+	delay     time.Duration
+	lastBatch map[string]sentBatch
+}
+
+func (s *chatSender) run(ctx context.Context, shutdown <-chan struct{}) {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	s.lastBatch = make(map[string]sentBatch)
+	for ctx.Err() == nil {
+		select {
+		case <-shutdown:
+			s.drain(ctx)
+			return
+		default:
+		}
+		s.sendNext(ctx, time.Now())
+		select {
+		case <-ctx.Done():
+			return
+		case <-shutdown:
+			s.drain(ctx)
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *chatSender) sendNext(ctx context.Context, now time.Time) {
+	if now.Before(s.next) || now.Before(s.limited) || now.Before(s.backoff) {
+		return
+	}
+	for _, channel := range s.channels {
+		paths := s.queue.pending(channel, true)
+		if len(paths) == 0 {
+			continue
+		}
+		path := paths[0]
+		batch := filepath.Dir(path)
+		last := s.lastBatch[channel]
+		if channel != "debug" && batch != last.id && now.Before(last.next) {
+			continue
+		}
+		if err := s.sendFile(ctx, path); err != nil {
+			if ctx.Err() == nil {
+				var limited *maxRateLimit
+				initial := s.retry
+				if errors.As(err, &limited) && limited.delay == 0 {
+					initial = max(initial, time.Minute)
+				}
+				s.delay = max(initial, 2*min(s.delay, 150*time.Second))
+				if limited != nil {
+					s.limited = time.Now().Add(max(s.delay, limited.delay))
+					logf("Send to %s rate limited for %s", channel, time.Until(s.limited).Round(time.Second))
+				} else {
+					s.backoff = time.Now().Add(s.delay)
+					logf("Send to %s failed; retry in %s", channel, s.delay)
+				}
+			}
+		} else {
+			s.delay = 0
+			if batch != last.id {
+				s.lastBatch[channel] = sentBatch{id: batch, next: s.next.Add(time.Minute - s.spacing)}
+			}
+		}
+		return
+	}
+}
+
+func (s *chatSender) drain(ctx context.Context) {
+	for _, channel := range s.channels {
+		for _, path := range s.queue.pending(channel, false) {
+			if ctx.Err() != nil || time.Now().Before(s.limited) {
+				return
+			}
+			wait(ctx, time.Until(s.next))
+			if ctx.Err() != nil {
+				return
+			}
+			if err := s.sendFile(ctx, path); err != nil {
+				logf("Shutdown send to %s failed: %v", channel, err)
+				var limited *maxRateLimit
+				if errors.As(err, &limited) {
+					return
+				}
+			}
+		}
+	}
+}
+
+func (s *chatSender) sendFile(ctx context.Context, path string) error {
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	s.next = time.Now().Add(s.spacing)
+	if err := s.post(ctx, s.chat, string(body)); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		logf("Cannot remove sent message: %v", err)
+	}
+	return nil
 }
 
 func wait(ctx context.Context, delay time.Duration) {
@@ -85,27 +241,4 @@ func wait(ctx context.Context, delay time.Duration) {
 	case <-timer.C:
 	case <-ctx.Done():
 	}
-}
-
-func splitEscaped(body string, limit int) []string {
-	var parts []string
-	start, used := 0, 0
-	for pos, char := range body {
-		width := 1
-		switch char {
-		case '&':
-			width = 5
-		case '<', '>':
-			width = 4
-		}
-		if used+width > limit {
-			parts = append(parts, body[start:pos])
-			start, used = pos, 0
-		}
-		used += width
-	}
-	if start < len(body) {
-		parts = append(parts, body[start:])
-	}
-	return parts
 }

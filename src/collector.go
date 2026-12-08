@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -9,7 +8,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 var (
@@ -26,9 +24,12 @@ type collector struct {
 	work  string
 	self  string
 
-	debug         strings.Builder
-	debugSize     int
+	debug         *os.File
 	debugDeadline time.Time
+	alerts        strings.Builder
+	alertUntil    time.Time
+	lastAlert     time.Time
+	lastIncident  time.Time
 	incidentFile  *os.File
 	incidentUntil time.Time
 	incidentError bool
@@ -37,12 +38,13 @@ type collector struct {
 
 func (c *collector) run(ctx context.Context, records <-chan record) error {
 	defer c.closeIncident()
+	defer c.closeDebug()
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return c.flushAll()
 		case line := <-records:
 			now := time.Now()
 			if err := c.flushDue(now); err != nil {
@@ -60,10 +62,16 @@ func (c *collector) run(ctx context.Context, records <-chan record) error {
 }
 
 func (c *collector) flushDue(now time.Time) error {
+	if c.alerts.Len() > 0 && !now.Before(c.alertUntil) {
+		if err := c.flushAlerts(now); err != nil {
+			return err
+		}
+	}
 	if c.incidentFile != nil && !now.Before(c.incidentUntil) {
 		if err := c.flushIncident(); err != nil {
 			return err
 		}
+		c.lastIncident = now
 	}
 	if !c.debugDeadline.IsZero() && !now.Before(c.debugDeadline) {
 		return c.flushDebug()
@@ -71,37 +79,70 @@ func (c *collector) flushDue(now time.Time) error {
 	return nil
 }
 
-func (c *collector) flushDebug() error {
-	err := c.queue.add("debug", c.debug.String())
-	c.debug.Reset()
-	c.debugSize = 0
-	c.debugDeadline = time.Time{}
+func (c *collector) flushAll() error {
+	var alertErr, incidentErr, debugErr error
+	if c.alerts.Len() > 0 {
+		alertErr = c.flushAlerts(time.Now())
+	}
+	if c.incidentFile != nil {
+		incidentErr = c.flushIncident()
+	}
+	if c.debug != nil {
+		debugErr = c.flushDebug()
+	}
+	return errors.Join(alertErr, incidentErr, debugErr)
+}
+
+func (c *collector) flushAlerts(now time.Time) error {
+	err := c.queue.add("alert", c.alerts.String())
+	c.alerts.Reset()
+	c.lastAlert = now
 	return err
 }
 
-func (c *collector) appendDebug(line string, now time.Time) error {
-	runes := []rune(line)
-	if c.debugSize+len(runes)+1 > c.maxChars {
-		if err := c.flushDebug(); err != nil {
-			return err
-		}
+func (c *collector) appendAlert(body string, now time.Time) error {
+	if c.alerts.Len() == 0 {
+		c.alertUntil = c.lastAlert.Add(time.Minute)
+	} else {
+		c.alerts.WriteString("\n\n")
 	}
-	for len(runes) > c.maxChars {
-		if err := c.queue.add("debug", string(runes[:c.maxChars])); err != nil {
-			return err
-		}
-		runes = runes[c.maxChars:]
+	c.alerts.WriteString(body)
+	if !now.Before(c.alertUntil) {
+		return c.flushAlerts(now)
 	}
-	if c.debugDeadline.IsZero() {
-		c.debugDeadline = now.Add(c.batch)
-	}
-	if c.debugSize > 0 {
-		c.debug.WriteByte('\n')
-		c.debugSize++
-	}
-	c.debug.WriteString(string(runes))
-	c.debugSize += len(runes)
 	return nil
+}
+
+func (c *collector) flushDebug() error {
+	defer c.closeDebug()
+	if _, err := c.debug.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	return c.queue.addReader("debug", c.debug)
+}
+
+func (c *collector) closeDebug() {
+	if c.debug != nil {
+		c.debug.Close()
+		os.Remove(c.debug.Name())
+		c.debug = nil
+	}
+	c.debugDeadline = time.Time{}
+}
+
+func (c *collector) appendDebug(line string, now time.Time) error {
+	if c.debug == nil {
+		file, err := os.CreateTemp(c.work, ".debug.")
+		if err != nil {
+			return err
+		}
+		c.debug = file
+		c.debugDeadline = now.Add(c.batch)
+	} else {
+		line = "\n" + line
+	}
+	_, err := c.debug.WriteString(line)
+	return err
 }
 
 func (c *collector) handle(line record, now time.Time) error {
@@ -115,18 +156,21 @@ func (c *collector) handle(line record, now time.Time) error {
 			if match == "[SUCCESS]" {
 				header = "✅ SUCCESS"
 			}
-			return c.queue.add("alert", header+"\n"+formatted)
-		}
-		isError := errorTag.MatchString(line.text)
-		if c.incidentFile == nil && (isError || warnTag.MatchString(line.text)) {
-			if err := c.openIncident(now); err != nil {
+			if err := c.appendAlert(header+"\n"+formatted, now); err != nil {
 				return err
 			}
+		} else {
+			isError := errorTag.MatchString(line.text)
+			if c.incidentFile == nil && (isError || warnTag.MatchString(line.text)) {
+				if err := c.openIncident(now); err != nil {
+					return err
+				}
+			}
+			c.incidentError = c.incidentError || isError
 		}
-		c.incidentError = c.incidentError || isError
 	}
 	if c.incidentFile != nil {
-		if _, err := c.incidentFile.WriteString(formatted + "\n"); err != nil {
+		if _, err := c.incidentFile.WriteString("\n" + formatted); err != nil {
 			return err
 		}
 	}
@@ -144,8 +188,11 @@ func (c *collector) openIncident(now time.Time) error {
 		return err
 	}
 	c.incidentFile, c.incidentUntil = f, now.Add(c.incident)
+	if earliest := c.lastIncident.Add(time.Minute); earliest.After(c.incidentUntil) {
+		c.incidentUntil = earliest
+	}
 	for _, line := range c.ring {
-		if _, err := f.WriteString(line + "\n"); err != nil {
+		if _, err := f.WriteString("\n" + line); err != nil {
 			return err
 		}
 	}
@@ -170,43 +217,5 @@ func (c *collector) flushIncident() error {
 	if c.incidentError {
 		header = "🚨 ERROR"
 	}
-	reader := bufio.NewReader(c.incidentFile)
-	chunk, size := header, utf8.RuneCountInString(header)
-	headerSize, lineLimit := size, c.maxChars-size-1
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return err
-		}
-		if len(line) != 0 {
-			runes := []rune(strings.TrimSuffix(line, "\n"))
-			for len(runes) > lineLimit {
-				if chunk != header {
-					if err := c.queue.add("error", chunk); err != nil {
-						return err
-					}
-					chunk, size = header, headerSize
-				}
-				if err := c.queue.add("error", header+"\n"+string(runes[:lineLimit])); err != nil {
-					return err
-				}
-				runes = runes[lineLimit:]
-			}
-			if size+1+len(runes) > c.maxChars {
-				if err := c.queue.add("error", chunk); err != nil {
-					return err
-				}
-				chunk, size = header, headerSize
-			}
-			chunk += "\n" + string(runes)
-			size += 1 + len(runes)
-		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
-	}
-	if chunk != header {
-		return c.queue.add("error", chunk)
-	}
-	return nil
+	return c.queue.addReader("error", io.MultiReader(strings.NewReader(header), c.incidentFile))
 }

@@ -38,8 +38,8 @@ func configuration() (config, error) {
 		name, fallback string
 		target         *time.Duration
 	}{
-		{"LOG_BATCH_SECONDS", "60", &c.batch}, {"INCIDENT_DELAY_SECONDS", "1", &c.incident},
-		{"SEND_RETRY_SECONDS", "3", &c.retry}, {"CONTAINER_SCAN_SECONDS", "1", &c.scan},
+		{"LOG_BATCH_SECONDS", "300", &c.batch}, {"INCIDENT_DELAY_SECONDS", "2", &c.incident},
+		{"SEND_RETRY_SECONDS", "30", &c.retry}, {"CONTAINER_SCAN_SECONDS", "1", &c.scan},
 	} {
 		seconds, err := strconv.ParseUint(env(setting.name, setting.fallback), 10, 33)
 		if err != nil || seconds == 0 {
@@ -104,37 +104,48 @@ func run(ctx context.Context, c config) error {
 	defer docker.close()
 	started := time.Now().UTC().Truncate(time.Second)
 	post := newSender(c)
+	aggregator := collector{config: c, queue: q, work: work, self: docker.self}
+	if err := aggregator.appendAlert(lifecycle("🟢 START", fmt.Sprintf("Starting docker-logs-to-max (version=%s)", c.version)), time.Now()); err != nil {
+		return err
+	}
+
 	var workers sync.WaitGroup
-	workerCtx, stop := context.WithCancel(context.Background())
-	defer func() {
-		stop()
-		workers.Wait()
-	}()
-	workers.Go(func() { q.send(workerCtx, "debug", c.debugChat, c.retry, post) })
-	workers.Go(func() { q.send(workerCtx, "error", c.alertChat, c.retry, post) })
-	workers.Go(func() { q.send(workerCtx, "alert", c.alertChat, c.retry, post) })
-	lifecycle(workerCtx, post, c.alertChat, "🟢 START", fmt.Sprintf("Starting docker-logs-to-max (version=%s)", c.version))
+	workerCtx, stopWorkers := context.WithCancel(context.Background())
+	defer stopWorkers()
+	shutdown := make(chan struct{})
+	alertSender := &chatSender{queue: q, chat: c.alertChat, channels: []string{"alert", "error"}, post: post, retry: c.retry, spacing: time.Second}
+	if c.debugChat == c.alertChat {
+		alertSender.channels = append(alertSender.channels, "debug")
+	} else {
+		debugSender := &chatSender{queue: q, chat: c.debugChat, channels: []string{"debug"}, post: post, retry: c.retry, spacing: time.Second}
+		workers.Go(func() { debugSender.run(workerCtx, shutdown) })
+	}
+	workers.Go(func() { alertSender.run(workerCtx, shutdown) })
 
 	records := make(chan record)
 	watchCtx, stopWatch := context.WithCancel(ctx)
-	workers.Go(func() { docker.watch(watchCtx, started, c.scan, records) })
-	defer stopWatch()
-	aggregator := collector{config: c, queue: q, work: work, self: docker.self}
+	workers.Go(func() {
+		docker.watch(watchCtx, started, c.scan, records)
+	})
 	err = aggregator.run(ctx, records)
+	stopWatch()
 	if ctx.Err() != nil {
-		lifecycle(workerCtx, post, c.alertChat, "🛑 STOP", fmt.Sprintf("Shutting down docker-logs-to-max (version=%s)", c.version))
+		stop := lifecycle("🛑 STOP", fmt.Sprintf("Shutting down docker-logs-to-max (version=%s)", c.version))
+		err = errors.Join(err, q.add("alert", stop))
+		deadline := time.AfterFunc(8*time.Second, stopWorkers)
+		defer deadline.Stop()
+		close(shutdown)
+	} else {
+		stopWorkers()
 	}
+	workers.Wait()
 	return err
 }
 
-func lifecycle(ctx context.Context, post sender, chat, header, message string) {
+func lifecycle(header, message string) string {
 	line := logLine("INFO", message)
 	fmt.Fprintln(os.Stderr, line)
-	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := post(deadline, chat, header+"\n[docker-logs-to-max] "+line+"\n"); err != nil {
-		logf("Could not send lifecycle alert")
-	}
+	return header + "\n[docker-logs-to-max] " + line
 }
 
 func main() {

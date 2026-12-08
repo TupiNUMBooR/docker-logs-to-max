@@ -12,12 +12,20 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 )
 
 type sender func(context.Context, string, string) error
+
+type maxRateLimit struct {
+	delay time.Duration
+	body  string
+}
+
+func (e *maxRateLimit) Error() string { return "MAX HTTP 429: " + e.body }
 
 var chatID = regexp.MustCompile(`^-?[0-9]+$`)
 var escapeHTML = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
@@ -88,6 +96,9 @@ func postMAX(ctx context.Context, client *http.Client, c config, chat, body stri
 		if json.Compact(&compact, data) == nil {
 			data = compact.Bytes()
 		}
+		if response.StatusCode == http.StatusTooManyRequests {
+			return &maxRateLimit{delay: retryAfter(response.Header.Get("Retry-After"), time.Now()), body: string(data)}
+		}
 		return fmt.Errorf("MAX HTTP %d: %s", response.StatusCode, data)
 	}
 	var result struct {
@@ -99,4 +110,14 @@ func postMAX(ctx context.Context, client *http.Client, c config, chat, body stri
 		return fmt.Errorf("MAX returned no message.body.mid")
 	}
 	return nil
+}
+
+func retryAfter(value string, now time.Time) time.Duration {
+	if seconds, err := strconv.ParseUint(value, 10, 33); err == nil {
+		return time.Duration(seconds) * time.Second
+	}
+	if date, err := http.ParseTime(value); err == nil {
+		return max(0, date.Sub(now))
+	}
+	return 0
 }
