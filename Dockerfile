@@ -1,20 +1,31 @@
 # Dockerfile
-FROM alpine:3.24
+FROM golang:1.27-alpine AS build
+WORKDIR /src
 
-RUN apk add --no-cache bash curl jq docker-cli ca-certificates findutils
+RUN apk add --no-cache ca-certificates
+COPY certs/ /usr/local/share/ca-certificates/
+RUN update-ca-certificates
 
-COPY . /repo/
+COPY src/go.* ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
 
-RUN cp /repo/certs/*.crt /usr/local/share/ca-certificates/ \
-    && update-ca-certificates
-
-RUN find /repo/src -type f -name '*.sh' -exec chmod +x {} +
-
-RUN bash /repo/test/run-tests.sh
-
-RUN cp -r /repo/src/. /app/
+COPY src/ ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go test -mod=readonly ./...
 
 ARG VERSION=dev
-ENV VERSION=$VERSION
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p /out/etc/ssl/certs /out/tmp && \
+    chmod 1777 /out/tmp && \
+    cp /etc/ssl/certs/ca-certificates.crt /out/etc/ssl/certs/ && \
+    CGO_ENABLED=0 go build -mod=readonly -trimpath \
+    -ldflags="-s -w -X=main.version=${VERSION:?}" -o /out/server .
 
-ENTRYPOINT ["/app/entrypoint.sh"]
+COPY LICENSE /out/
+
+FROM scratch
+COPY --from=build /out/ /
+ENTRYPOINT ["/server"]

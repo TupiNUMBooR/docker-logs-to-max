@@ -6,7 +6,7 @@
 [![Release Date](https://img.shields.io/github/release-date/TupiNUMBooR/docker-logs-to-max)](https://github.com/TupiNUMBooR/docker-logs-to-max/releases/latest)
 [![Build](https://img.shields.io/github/actions/workflow/status/TupiNUMBooR/docker-logs-to-max/release.yml?label=build&logo=githubactions)](https://github.com/TupiNUMBooR/docker-logs-to-max/actions/workflows/release.yml)
 
-[![Top Lang](https://img.shields.io/github/languages/top/TupiNUMBooR/docker-logs-to-max?logo=gnubash)](src)
+[![Top Lang](https://img.shields.io/github/languages/top/TupiNUMBooR/docker-logs-to-max?logo=go)](src)
 [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 Собирает логи контейнеров одного проекта Docker Compose и отправляет их в MAX. Все строки идут в отладочный чат пачками. Второй чат получает предупреждения и ошибки с соседними строками лога, явные уведомления `[ALERT]` и `[SUCCESS]`, а также сообщения о запуске и остановке сервиса.
@@ -53,3 +53,4 @@ services:
 ```
 
 Сервис узнаёт имя проекта по метке своего контейнера и через Docker socket читает логи контейнеров с той же меткой.
+После обрыва чтение возобновляется с небольшим перекрытием по времени. Сервис дочитывает доступные Docker строки и отбрасывает уже прочитанные повторы.
