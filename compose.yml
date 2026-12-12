@@ -8,12 +8,12 @@ services:
     image: docker-logs-to-max:${VERSION:-dev}
     restart: unless-stopped
     environment:
-      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN}
-      MAX_DEBUG_CHAT_ID: ${MAX_DEBUG_CHAT_ID}
-      MAX_ALERT_CHAT_ID: ${MAX_ALERT_CHAT_ID}
-      LOG_BATCH_SECONDS: 300
-      CONTEXT_BEFORE_LINES: 10
-      INCIDENT_DELAY_SECONDS: 2
+      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN:?}
+      MAX_DEBUG_CHAT_ID: ${MAX_DEBUG_CHAT_ID:?}
+      MAX_ALERT_CHAT_ID: ${MAX_ALERT_CHAT_ID:?}
+      LOG_BATCH_SECONDS: "300"
+      CONTEXT_BEFORE_LINES: "10"
+      INCIDENT_DELAY_SECONDS: "2"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 

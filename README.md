@@ -13,17 +13,15 @@
 
 Для пачки с ошибкой в чат алертов сначала идут новые строки перед ошибкой (по умолчанию до 10), затем отдельное сообщение с самой ошибкой в первой строке и последующими логами. Если предыдущих строк нет, отправляется только сообщение с ошибкой. Строки уже поставленной в очередь пачки больше не попадают в контекст следующих ошибок. Слишком длинные части пачки с ошибкой сокращаются до лимита MAX. Полные логи остаются в отладочном чате.
 
-## Настройка
+## Локальный запуск
 
-Понадобятся Docker с Compose, токен MAX-бота и два чата, в которые бот может писать. Создайте `.env` рядом с `compose.yml` и подставьте свои значения.
+Создайте `.env` с токеном бота и ID двух чатов, в которые бот может писать.
 
 ```dotenv
 MAX_BOT_TOKEN=your-max-bot-token
 MAX_DEBUG_CHAT_ID=-123
 MAX_ALERT_CHAT_ID=-456
 ```
-
-## Пример
 
 ```sh
 docker compose up --build
@@ -37,9 +35,9 @@ docker compose up --build
 docker compose restart example
 ```
 
-## Подключение к своему проекту
+## В своём Docker Compose
 
-Добавьте сервис в `compose.yml` вашего приложения и задайте переменные MAX в его `.env`.
+Добавьте сервис в Compose-проект, логи которого нужно собирать.
 
 ```yaml
 services:
@@ -47,9 +45,12 @@ services:
     image: ghcr.io/tupinumboor/docker-logs-to-max:latest
     restart: unless-stopped
     environment:
-      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN}
-      MAX_DEBUG_CHAT_ID: ${MAX_DEBUG_CHAT_ID}
-      MAX_ALERT_CHAT_ID: ${MAX_ALERT_CHAT_ID}
+      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN:?}
+      MAX_DEBUG_CHAT_ID: ${MAX_DEBUG_CHAT_ID:?}
+      MAX_ALERT_CHAT_ID: ${MAX_ALERT_CHAT_ID:?}
+      LOG_BATCH_SECONDS: "300"
+      CONTEXT_BEFORE_LINES: "10"
+      INCIDENT_DELAY_SECONDS: "2"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 ```
