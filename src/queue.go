@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type queue struct {
@@ -23,15 +24,23 @@ func (q *queue) add(channel, body string) error {
 }
 
 func (q *queue) addIncident(before string, body io.Reader) error {
-	previous, err := messagePrefix(strings.NewReader(before), q.maxChars-11)
+	previous, err := incidentMessage("📋 Logs before error", strings.NewReader(before), q.maxChars-11)
 	if err != nil {
 		return err
 	}
-	incident, err := messagePrefix(body, q.maxChars-11)
+	incident, err := incidentMessage("🔴 Error", body, q.maxChars-11)
 	if err != nil {
 		return err
 	}
 	return q.addReader("error", strings.NewReader(previous), strings.NewReader(incident))
+}
+
+func incidentMessage(label string, body io.Reader, limit int) (string, error) {
+	text, err := messagePrefix(body, limit-2*(utf8.RuneCountInString(label)+1))
+	if err != nil || text == "" {
+		return "", err
+	}
+	return label + "\n" + text + "\n" + label, nil
 }
 
 func messagePrefix(body io.Reader, limit int) (string, error) {

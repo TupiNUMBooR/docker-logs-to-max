@@ -67,8 +67,8 @@ func TestCollector(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got, want := queued(t, q, "error"), []string{
-		"[worker] second\n[worker] [WARN] slow",
-		"[another] [ERROR] failed\n[worker] [ALERT] now\n[worker] [SUCCESS] done\n[worker] after",
+		"📋 Logs before error\n[worker] second\n[worker] [WARN] slow\n📋 Logs before error",
+		"🔴 Error\n[another] [ERROR] failed\n[worker] [ALERT] now\n[worker] [SUCCESS] done\n[worker] after\n🔴 Error",
 	}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("error queue = %q, want %q", got, want)
 	}
@@ -116,12 +116,14 @@ func TestLongIncidentKeepsTwoMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	parts := queued(t, q, "error")
-	if len(parts) != 2 || !strings.HasPrefix(parts[1], "[worker] [ERROR] failure\n") {
+	if len(parts) != 2 || !strings.HasPrefix(parts[1], "🔴 Error\n[worker] [ERROR] failure\n") {
 		t.Fatalf("invalid incident messages: %q", parts)
 	}
-	for _, part := range parts {
-		if !strings.HasSuffix(part, "\n…") || utf8.RuneCountInString(escapeHTML.Replace(part))+11 > q.maxChars {
-			t.Fatalf("incident message exceeds the limit or lacks a truncation marker: %q", part)
+	for i, label := range []string{"📋 Logs before error", "🔴 Error"} {
+		part := parts[i]
+		if !strings.HasPrefix(part, label+"\n") || !strings.HasSuffix(part, "\n…\n"+label) ||
+			!utf8.ValidString(part) || utf8.RuneCountInString(escapeHTML.Replace(part))+11 > q.maxChars {
+			t.Fatalf("invalid truncated incident message: %q", part)
 		}
 	}
 }
@@ -164,8 +166,10 @@ func TestCollectorWindowsAndShutdown(t *testing.T) {
 	}
 	flush(62 * time.Second)
 	want := []string{
-		"[worker] before", "[worker] [ERROR] first\n[worker] [ALERT] first",
-		"[worker] fresh context", "[worker] [ERROR] second\n[worker] [ALERT] second\n[worker] [ALERT] third\n[worker] more context",
+		"📋 Logs before error\n[worker] before\n📋 Logs before error",
+		"🔴 Error\n[worker] [ERROR] first\n[worker] [ALERT] first\n🔴 Error",
+		"📋 Logs before error\n[worker] fresh context\n📋 Logs before error",
+		"🔴 Error\n[worker] [ERROR] second\n[worker] [ALERT] second\n[worker] [ALERT] third\n[worker] more context\n🔴 Error",
 	}
 	if got := queued(t, q, "error"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("error queue = %q, want %q", got, want)
@@ -182,6 +186,9 @@ func TestCollectorWindowsAndShutdown(t *testing.T) {
 		if got := queued(t, q, channel); len(got) != count || !strings.Contains(got[count-1], "at shutdown") {
 			t.Fatalf("shutdown %s: %q", channel, got)
 		}
+	}
+	if got, want := queued(t, q, "error")[4], "🔴 Error\n[worker] [ERROR] at shutdown\n[worker] [ALERT] at shutdown\n🔴 Error"; got != want {
+		t.Fatalf("error without preceding context = %q, want %q", got, want)
 	}
 }
 
