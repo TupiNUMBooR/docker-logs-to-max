@@ -24,16 +24,18 @@ type collector struct {
 	work  string
 	self  string
 
-	debug         *os.File
-	debugDeadline time.Time
-	alerts        strings.Builder
-	alertUntil    time.Time
-	lastAlert     time.Time
-	lastIncident  time.Time
-	incidentFile  *os.File
-	incidentUntil time.Time
-	incidentError bool
-	ring          []string
+	debug          *os.File
+	debugDeadline  time.Time
+	alerts         strings.Builder
+	alertUntil     time.Time
+	lastAlert      time.Time
+	lastIncident   time.Time
+	incidentFile   *os.File
+	incidentUntil  time.Time
+	incidentError  bool
+	incidentStart  int64
+	incidentBefore string
+	ring           []string
 }
 
 func (c *collector) run(ctx context.Context, records <-chan record) error {
@@ -166,7 +168,15 @@ func (c *collector) handle(line record, now time.Time) error {
 					return err
 				}
 			}
-			c.incidentError = c.incidentError || isError
+			if isError && !c.incidentError {
+				offset, err := c.incidentFile.Seek(0, io.SeekCurrent)
+				if err != nil {
+					return err
+				}
+				c.incidentError = true
+				c.incidentStart = offset + 1 // Skip the newline added before this line.
+				c.incidentBefore = strings.Join(c.ring, "\n")
+			}
 		}
 	}
 	if c.incidentFile != nil {
@@ -191,11 +201,7 @@ func (c *collector) openIncident(now time.Time) error {
 	if earliest := c.lastIncident.Add(time.Minute); earliest.After(c.incidentUntil) {
 		c.incidentUntil = earliest
 	}
-	for _, line := range c.ring {
-		if _, err := f.WriteString("\n" + line); err != nil {
-			return err
-		}
-	}
+	c.incidentBefore = strings.Join(c.ring, "\n")
 	return nil
 }
 
@@ -206,16 +212,28 @@ func (c *collector) closeIncident() {
 		c.incidentFile = nil
 	}
 	c.incidentError = false
+	c.incidentStart = 0
+	c.incidentBefore = ""
 }
 
 func (c *collector) flushIncident() error {
 	defer c.closeIncident()
-	if _, err := c.incidentFile.Seek(0, io.SeekStart); err != nil {
+	if _, err := c.incidentFile.Seek(c.incidentStart, io.SeekStart); err != nil {
 		return err
 	}
-	header := "⚠️ WARN"
 	if c.incidentError {
-		header = "🚨 ERROR"
+		if err := c.queue.addIncident(c.incidentBefore, c.incidentFile); err != nil {
+			return err
+		}
+	} else {
+		header := "⚠️ WARN"
+		if c.incidentBefore != "" {
+			header += "\n" + c.incidentBefore
+		}
+		if err := c.queue.addReader("error", io.MultiReader(strings.NewReader(header), c.incidentFile)); err != nil {
+			return err
+		}
 	}
-	return c.queue.addReader("error", io.MultiReader(strings.NewReader(header), c.incidentFile))
+	c.ring = c.ring[:0]
+	return nil
 }

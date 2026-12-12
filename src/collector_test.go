@@ -66,8 +66,15 @@ func TestCollector(t *testing.T) {
 	if err := c.flushDue(now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := queued(t, q, "error"), []string{"🚨 ERROR\n[worker] first\n[worker] second\n[worker] [WARN] slow\n[another] [ERROR] failed\n[worker] [ALERT] now\n[worker] [SUCCESS] done\n[worker] after"}; !reflect.DeepEqual(got, want) {
+	if got, want := queued(t, q, "error"), []string{
+		"[worker] second\n[worker] [WARN] slow",
+		"[another] [ERROR] failed\n[worker] [ALERT] now\n[worker] [SUCCESS] done\n[worker] after",
+	}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("error queue = %q, want %q", got, want)
+	}
+	paths := q.pending("error", false)
+	if len(paths) != 2 || filepath.Dir(paths[0]) != filepath.Dir(paths[1]) {
+		t.Fatalf("context and error must share a batch: %v", paths)
 	}
 	if got, want := queued(t, q, "alert"), []string{"🔔 ALERT\n[worker] [ALERT] now"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("alert queue = %q, want %q", got, want)
@@ -103,6 +110,22 @@ func TestLongEscapedMessage(t *testing.T) {
 	}
 }
 
+func TestLongIncidentKeepsTwoMessages(t *testing.T) {
+	q := testQueue(t, 100)
+	if err := q.addIncident(strings.Repeat("<&>", 100), strings.NewReader("[worker] [ERROR] failure\n"+strings.Repeat("<&>", 100))); err != nil {
+		t.Fatal(err)
+	}
+	parts := queued(t, q, "error")
+	if len(parts) != 2 || !strings.HasPrefix(parts[1], "[worker] [ERROR] failure\n") {
+		t.Fatalf("invalid incident messages: %q", parts)
+	}
+	for _, part := range parts {
+		if !strings.HasSuffix(part, "\n…") || utf8.RuneCountInString(escapeHTML.Replace(part))+11 > q.maxChars {
+			t.Fatalf("incident message exceeds the limit or lacks a truncation marker: %q", part)
+		}
+	}
+}
+
 func TestCollectorWindowsAndShutdown(t *testing.T) {
 	q := testQueue(t, 3500)
 	c := collector{config: config{beforeLines: 2, batch: 5 * time.Minute, incident: 2 * time.Second}, queue: q, work: t.TempDir()}
@@ -123,12 +146,13 @@ func TestCollectorWindowsAndShutdown(t *testing.T) {
 	handle(0, "[ERROR] first")
 	handle(0, "[ALERT] first")
 	flush(2 * time.Second)
+	handle(9*time.Second, "fresh context")
 	handle(10*time.Second, "[ERROR] second")
 	handle(15*time.Second, "[ALERT] second")
 	handle(20*time.Second, "[ALERT] third")
 	handle(30*time.Second, "more context")
 	flush(time.Minute - time.Millisecond)
-	if got := queued(t, q, "error"); len(got) != 1 {
+	if got := queued(t, q, "error"); len(got) != 2 {
 		t.Fatalf("errors before deadline: %q", got)
 	}
 	if got := queued(t, q, "alert"); len(got) != 1 {
@@ -139,8 +163,12 @@ func TestCollectorWindowsAndShutdown(t *testing.T) {
 		t.Fatalf("accumulated alerts: %q", got)
 	}
 	flush(62 * time.Second)
-	if got := queued(t, q, "error"); len(got) != 2 || !strings.Contains(got[1], "[ERROR] second") || !strings.Contains(got[1], "more context") {
-		t.Fatalf("accumulated errors: %q", got)
+	want := []string{
+		"[worker] before", "[worker] [ERROR] first\n[worker] [ALERT] first",
+		"[worker] fresh context", "[worker] [ERROR] second\n[worker] [ALERT] second\n[worker] [ALERT] third\n[worker] more context",
+	}
+	if got := queued(t, q, "error"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("error queue = %q, want %q", got, want)
 	}
 	handle(63*time.Second, "[ERROR] at shutdown")
 	handle(64*time.Second, "[ALERT] at shutdown")
@@ -150,7 +178,7 @@ func TestCollectorWindowsAndShutdown(t *testing.T) {
 	if err := c.flushAll(); err != nil {
 		t.Fatal(err)
 	}
-	for channel, count := range map[string]int{"alert": 3, "error": 3, "debug": 1} {
+	for channel, count := range map[string]int{"alert": 3, "error": 5, "debug": 1} {
 		if got := queued(t, q, channel); len(got) != count || !strings.Contains(got[count-1], "at shutdown") {
 			t.Fatalf("shutdown %s: %q", channel, got)
 		}

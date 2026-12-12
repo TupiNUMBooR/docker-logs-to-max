@@ -22,14 +22,49 @@ func (q *queue) add(channel, body string) error {
 	return q.addReader(channel, strings.NewReader(body))
 }
 
-func (q *queue) addReader(channel string, body io.Reader) error {
+func (q *queue) addIncident(before string, body io.Reader) error {
+	previous, err := messagePrefix(strings.NewReader(before), q.maxChars-11)
+	if err != nil {
+		return err
+	}
+	incident, err := messagePrefix(body, q.maxChars-11)
+	if err != nil {
+		return err
+	}
+	return q.addReader("error", strings.NewReader(previous), strings.NewReader(incident))
+}
+
+func messagePrefix(body io.Reader, limit int) (string, error) {
+	r := bufio.NewReader(body)
+	var text strings.Builder
+	size, cutAt := 0, 0
+	for {
+		char, _, err := r.ReadRune()
+		if errors.Is(err, io.EOF) {
+			return text.String(), nil
+		}
+		if err != nil {
+			return "", err
+		}
+		width := escapedWidth(char)
+		if size+width > limit {
+			return text.String()[:cutAt] + "\n…", nil
+		}
+		text.WriteRune(char)
+		size += width
+		if size <= limit-2 {
+			cutAt = text.Len()
+		}
+	}
+}
+
+func (q *queue) addReader(channel string, bodies ...io.Reader) error {
 	dir := filepath.Join(q.dir, channel)
 	staging, err := os.MkdirTemp(dir, ".batch.")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(staging)
-	r := bufio.NewReader(body)
 	var part strings.Builder
 	size, index := 0, 0
 	save := func() error {
@@ -42,26 +77,29 @@ func (q *queue) addReader(channel string, body io.Reader) error {
 		index++
 		return nil
 	}
-	for {
-		char, _, err := r.ReadRune()
-		if errors.Is(err, io.EOF) {
-			break
+	for _, body := range bodies {
+		r := bufio.NewReader(body)
+		for {
+			char, _, err := r.ReadRune()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			width := escapedWidth(char)
+			if size+width > q.maxChars-11 {
+				if err := save(); err != nil {
+					return err
+				}
+			}
+			part.WriteRune(char)
+			size += width
 		}
-		if err != nil {
-			return err
-		}
-		width := escapedWidth(char)
-		if size+width > q.maxChars-11 {
+		if part.Len() > 0 {
 			if err := save(); err != nil {
 				return err
 			}
-		}
-		part.WriteRune(char)
-		size += width
-	}
-	if part.Len() > 0 {
-		if err := save(); err != nil {
-			return err
 		}
 	}
 	if index == 0 {
